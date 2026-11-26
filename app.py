@@ -1,7 +1,10 @@
 """Interfaz gráfica (Tkinter) del sistema experto de diagnóstico de dispositivos."""
+import sys
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
+import bd
+import confianza
 from catalogo import DISPOSITIVOS, SINTOMAS_POR_ID, raices_por_categoria
 from dialogo import Consulta, detectar_sintomas
 
@@ -14,11 +17,15 @@ class App(tk.Tk):
         self.title("Sistema experto – Diagnóstico de celulares, tablets, laptops y PCs")
         self.geometry("1060x720")
         self.minsize(940, 640)
+        if "demo" in bd.RUTA.name:
+            self.title(self.title() + "   [MODO DEMO – datos sintéticos]")
 
         self.tipo = tk.StringVar(value="celular")
         self.checks = {}      # id de síntoma -> BooleanVar (lista principal)
         self.extra = set()    # síntomas detectados en el texto que no están en la lista
         self.consulta = None  # Consulta en curso (None = no hay ninguna)
+        self.texto_consulta = ""                    # texto libre de la consulta en curso
+        self.var_guardar = tk.BooleanVar(value=True)  # ¿guardar la consulta en la BD?
 
         self._estilos()
         self._construir()
@@ -28,6 +35,15 @@ class App(tk.Tk):
         self.bind_all("<MouseWheel>", self._rueda)
         self.bind_all("<Button-4>", self._rueda)   # Linux
         self.bind_all("<Button-5>", self._rueda)
+
+        try:
+            bd.inicializar()
+            self.bd_ok = True
+        except Exception as e:
+            self.bd_ok = False
+            messagebox.showwarning(
+                "Base de datos",
+                f"No se pudo abrir la base de datos; las consultas no se guardarán.\n\n{e}")
 
     # ═════════════════════ construcción de la ventana ═════════════════════
     def _estilos(self):
@@ -86,6 +102,9 @@ class App(tk.Tk):
         self.btn_iniciar = ttk.Button(izq, text="Iniciar diagnóstico",
                                       style="Accent.TButton", command=self._iniciar)
         self.btn_iniciar.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        ttk.Checkbutton(izq, text="Guardar la consulta en este equipo para mejorar el sistema",
+                        variable=self.var_guardar
+                        ).grid(row=4, column=0, sticky="w", pady=(6, 0))
 
         # ---------- columna derecha: conversación y resultados ----------
         der = ttk.LabelFrame(cuerpo, text=" Consulta ", padding=8)
@@ -190,6 +209,7 @@ class App(tk.Tk):
         if self.consulta is not None:
             return
         self._detectar(silencioso=True)
+        self.texto_consulta = self.txt_desc.get("1.0", "end").strip()
         iniciales = [sid for sid, var in self.checks.items() if var.get()]
         iniciales += [sid for sid in sorted(self.extra) if sid not in iniciales]
         if not iniciales:
@@ -250,6 +270,10 @@ class App(tk.Tk):
 
         self._log("─" * 46 + "\n", "suave")
         self._log("DIAGNÓSTICO\n", "titulo")
+        ids_bd = self._guardar(resultados[:5])
+        if ids_bd:
+            self._log("Tu consulta se guardó en este equipo. Marca si cada diagnóstico fue "
+                      "acertado: así el sistema podrá mejorar.\n", "suave")
 
         if not resultados:
             self._log("\nCon los síntomas indicados no encontré una falla probable. "
@@ -258,17 +282,82 @@ class App(tk.Tk):
             llenos = round(h["confianza"] * 10)
             barra = "█" * llenos + "░" * (10 - llenos)
             self._log(f"\n{n}. {h['falla']}\n", "alerta" if h["urgente"] else "falla")
-            self._log(f"   Confianza: {barra} {h['confianza']:.0%}\n", "suave")
+            self._log(f"   Confianza: {barra} {h['confianza']:.0%}  {self._origen(h)}\n",
+                      "suave")
             self._log("   Qué hacer: ", "sistema")
             self._log(h["solucion"] + "\n")
             self._log("   Por qué: ", "sistema")
             self._log(f"{h['porque']} (regla {h['regla']})\n")
+            if ids_bd:
+                self._log_feedback(ids_bd[n - 1])
         if len(resultados) > 5:
             self._log(f"\n…y {len(resultados) - 5} posibilidad(es) menos probables.\n", "suave")
 
         self._log("\nEsto es una orientación basada en reglas; no sustituye la revisión "
                   "de un técnico.\n", "suave")
         self._terminar()
+
+    @staticmethod
+    def _origen(h):
+        """Texto que explica de dónde sale el porcentaje mostrado."""
+        if h["estado"] == "fija":
+            return "(regla de seguridad: valor fijo)"
+        if h["estado"] == "ajustada":
+            return (f"(ajustada con {h['casos']} casos; "
+                    f"valor inicial {h['confianza_base']:.0%})")
+        if h["casos"]:
+            return (f"(valor inicial; {h['casos']} caso(s) evaluado(s), "
+                    f"se ajusta desde {confianza.MIN_CASOS})")
+        return "(valor inicial del experto)"
+
+    # ═════════════════════ base de datos y feedback ═════════════════════
+    def _guardar(self, mostrados):
+        """Guarda la consulta; devuelve los ids de diagnóstico (o [] si no se guardó)."""
+        if not (self.bd_ok and self.var_guardar.get() and mostrados):
+            return []
+        try:
+            return bd.guardar_consulta(self.consulta.tipo, self.texto_consulta,
+                                       self.consulta.presentes(), mostrados)
+        except Exception as e:
+            self._log(f"\n(No se pudo guardar la consulta: {e})\n", "suave")
+            return []
+
+    def _log_feedback(self, diagnostico_id):
+        """Inserta, dentro del texto, los botones «¿Fue acertado?» de un diagnóstico."""
+        self.log.configure(state="normal")
+        self.log.insert("end", "   ")
+        self.log.window_create("end", window=self._widget_feedback(diagnostico_id))
+        self.log.insert("end", "\n")
+        self.log.configure(state="disabled")
+        self.log.see("end")
+
+    def _widget_feedback(self, diagnostico_id):
+        marco = tk.Frame(self.log, background="#fafafa")
+        etiqueta = tk.Label(marco, text="¿Fue acertado?", background="#fafafa",
+                            foreground="#666666", font=(FUENTE, 9))
+        etiqueta.pack(side="left", padx=(0, 6))
+
+        def marcar(resultado):
+            falla_real = None
+            if resultado == "incorrecto":
+                falla_real = simpledialog.askstring(
+                    "Falla real",
+                    "Si sabes cuál era la falla real, escríbela (opcional):",
+                    parent=self)
+            try:
+                bd.guardar_feedback(diagnostico_id, resultado, falla_real)
+            except Exception as e:
+                messagebox.showerror("Base de datos",
+                                     f"No se pudo guardar tu respuesta:\n{e}")
+                return
+            nombre = {"correcto": "✔ acertado", "incorrecto": "✘ no era",
+                      "no_se": "sin opinión"}[resultado]
+            etiqueta.config(text=f"Registrado: {nombre}", foreground="#2e7d32")
+
+        for texto, valor in (("✔ Sí", "correcto"), ("✘ No", "incorrecto"), ("No sé", "no_se")):
+            ttk.Button(marco, text=texto, width=6,
+                       command=lambda v=valor: marcar(v)).pack(side="left", padx=2)
+        return marco
 
     def _terminar(self):
         """Fin de la consulta: se puede ajustar la entrada y volver a diagnosticar."""
@@ -319,6 +408,8 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    if "--demo" in sys.argv:   # usa la base de datos de prueba (ver simular.py)
+        bd.RUTA = bd.RUTA.with_name("diagnosticos_demo.db")
     try:  # nitidez en pantallas con escala alta (Windows)
         import ctypes
         ctypes.windll.shcore.SetProcessDpiAwareness(1)

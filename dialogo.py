@@ -89,8 +89,12 @@ class Consulta:
         return [sid for sid, valor in self.conocidos.items() if valor is True]
 
     # ---------- inferencia ----------
-    def diagnosticar(self):
-        """Carga los hechos en el motor Experta y devuelve los diagnósticos."""
+    def diagnosticar(self, usar_bd=True):
+        """Carga los hechos en el motor Experta y devuelve los diagnósticos.
+
+        Con usar_bd=True, la confianza de cada regla se ajusta con la
+        retroalimentación guardada (ver confianza.py).
+        """
         from experta import Fact  # noqa: F401  (falla aquí si no está instalado)
         from hechos import Dispositivo, Sintoma, Hallazgo
         from reglas import Diagnostico
@@ -104,7 +108,7 @@ class Consulta:
 
         resultados = [f for f in motor.facts.values() if isinstance(f, Hallazgo)]
         resultados.sort(key=lambda h: h["confianza"], reverse=True)
-        return [
+        salida = [
             {
                 "regla": h["regla"],
                 "falla": h["falla"],
@@ -115,3 +119,13 @@ class Consulta:
             }
             for h in resultados
         ]
+
+        conteos = {}
+        if usar_bd:
+            try:
+                import bd
+                conteos = bd.conteos_por_regla()
+            except Exception:
+                conteos = {}   # sin base o sin datos: se usan los valores del experto
+        import confianza
+        return confianza.ajustar(salida, conteos)
