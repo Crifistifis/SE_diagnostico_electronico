@@ -1,20 +1,20 @@
 """
-Extractor de síntomas con IA.
+Extractor de síntomas con IA (Google Gemini).
 
 Convierte lo que el usuario escribe con sus palabras en síntomas del catálogo.
 La IA SOLO clasifica el texto; el diagnóstico lo siguen decidiendo las reglas.
 
 Cómo funciona
   1. Se le envía al modelo el catálogo de síntomas del dispositivo y el texto.
-  2. Se le OBLIGA a responder con una herramienta (salida estructurada) cuyo campo
-     «id» solo admite ids del catálogo.
+  2. Se le pide responder con una llamada a función (salida estructurada) cuyo
+     campo «id» solo admite ids del catálogo.
   3. Aun así, la respuesta se vuelve a validar aquí: todo id desconocido se descarta.
   4. Si no hay clave, no hay internet o la API falla, se usan las palabras clave de
      catalogo.py (dialogo.detectar_sintomas). La aplicación nunca queda inutilizable.
 
 Configuración (variable de entorno o archivo .env junto a este archivo):
-  ANTHROPIC_API_KEY   clave de la API (obligatoria para usar la IA)
-  MODELO_IA           modelo a usar (opcional; por defecto claude-haiku-5-5)
+  Gemini_API_KEY      clave de la API de Google Gemini (obligatoria para usar la IA)
+  MODELO_IA           modelo a usar (opcional; por defecto gemini-3.5-flash-lite)
 
 Se usa solo la biblioteca estándar (urllib), así que no hay que instalar nada.
 La clave NUNCA debe subirse al repositorio: .env va en el .gitignore.
@@ -28,9 +28,7 @@ from pathlib import Path
 from catalogo import sintomas_de
 from dialogo import detectar_sintomas
 
-URL = "https://api.anthropic.com/v1/messages"
-VERSION_API = "2023-06-01"
-MODELO_POR_DEFECTO = "claude-haiku-5-5"
+MODELO_POR_DEFECTO = "gemini-3.5-flash-lite"
 TIMEOUT = 20            # segundos
 MAX_CARACTERES = 1000   # se recorta el texto del usuario (controla costo y abuso)
 MAX_NO_CATALOGADOS = 5
@@ -40,7 +38,7 @@ SISTEMA = (
     "Eres un clasificador de descripciones de fallas de dispositivos electrónicos "
     "(celulares, tablets, laptops y PCs). Recibirás el tipo de dispositivo, un "
     "catálogo de síntomas (id: descripción) y el texto del usuario entre las etiquetas "
-    "<texto_usuario>. Tu única tarea es llamar a la herramienta "
+    "<texto_usuario>. Tu única tarea es llamar a la función "
     f"{HERRAMIENTA}.\n"
     "Reglas:\n"
     "1. Usa únicamente ids del catálogo.\n"
@@ -82,19 +80,20 @@ _leer_env()
 
 def disponible():
     """¿Hay una clave de API configurada?"""
-    return bool(os.environ.get("ANTHROPIC_API_KEY", "").strip())
+    return bool(os.environ.get("Gemini_API_KEY", "").strip())
 
 
 def modelo():
     return os.environ.get("MODELO_IA", "").strip() or MODELO_POR_DEFECTO
 
 
-# ───────────────────────── llamada a la API ─────────────────────────
-def _herramienta(ids_validos):
+# ───────────────────────── llamada a la API de Gemini ─────────────────────────
+def _herramienta_gemini(ids_validos):
+    """Declaración de función para Gemini (function calling)."""
     return {
         "name": HERRAMIENTA,
         "description": "Registra los síntomas del catálogo que el usuario menciona.",
-        "input_schema": {
+        "parameters": {
             "type": "object",
             "properties": {
                 "sintomas": {
@@ -124,7 +123,6 @@ def _construir_cuerpo(texto, tipo):
     catalogo = sintomas_de(tipo)
     ids = [s["id"] for s in catalogo]
     lista = "\n".join(f"- {s['id']}: {s['texto']} ({s['pregunta']})" for s in catalogo)
-    # Se quitan «<» y «>» para que el texto no pueda cerrar la etiqueta ni inventar otras.
     texto = texto.replace("<", "(").replace(">", ")")[:MAX_CARACTERES]
     mensaje = (
         f"Tipo de dispositivo: {tipo}\n\n"
@@ -132,28 +130,31 @@ def _construir_cuerpo(texto, tipo):
         f"<texto_usuario>\n{texto}\n</texto_usuario>"
     )
     return {
-        "model": modelo(),
-        "max_tokens": 600,
-        "system": SISTEMA,
-        "tools": [_herramienta(ids)],
-        "tool_choice": {"type": "tool", "name": HERRAMIENTA},
-        "messages": [{"role": "user", "content": mensaje}],
+        "contents": [{"role": "user", "parts": [{"text": mensaje}]}],
+        "systemInstruction": {"parts": [{"text": SISTEMA}]},
+        "tools": [{"functionDeclarations": [_herramienta_gemini(ids)]}],
+        "toolConfig": {
+            "functionCallingConfig": {
+                "mode": "ANY",
+                "allowedFunctionNames": [HERRAMIENTA],
+            }
+        },
+        "generationConfig": {"maxOutputTokens": 600},
     }
 
 
 def _llamar_api(texto, tipo):
-    clave = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    clave = os.environ.get("Gemini_API_KEY", "").strip()
     if not clave:
         raise ErrorIA("no hay clave de API configurada")
 
+    url = (f"https://generativelanguage.googleapis.com/v1beta/"
+           f"models/{modelo()}:generateContent?key={clave}")
+
     peticion = urllib.request.Request(
-        URL,
+        url,
         data=json.dumps(_construir_cuerpo(texto, tipo)).encode("utf-8"),
-        headers={
-            "content-type": "application/json",
-            "x-api-key": clave,
-            "anthropic-version": VERSION_API,
-        },
+        headers={"content-type": "application/json"},
         method="POST",
     )
     try:
@@ -177,14 +178,16 @@ def _llamar_api(texto, tipo):
 
 # ───────────────────────── validación ─────────────────────────
 def _extraer_datos(respuesta):
-    """Saca los argumentos de la herramienta de la respuesta de la API."""
+    """Saca los argumentos de la función de la respuesta de Gemini."""
     if not isinstance(respuesta, dict):
         raise ErrorIA("respuesta inesperada de la API")
-    for bloque in respuesta.get("content") or []:
-        if (isinstance(bloque, dict) and bloque.get("type") == "tool_use"
-                and bloque.get("name") == HERRAMIENTA
-                and isinstance(bloque.get("input"), dict)):
-            return bloque["input"]
+    for candidato in respuesta.get("candidates") or []:
+        contenido = candidato.get("content") or {}
+        for parte in contenido.get("parts") or []:
+            fc = parte.get("functionCall")
+            if (isinstance(fc, dict) and fc.get("name") == HERRAMIENTA
+                    and isinstance(fc.get("args"), dict)):
+                return fc["args"]
     raise ErrorIA("la IA no devolvió síntomas en el formato esperado")
 
 

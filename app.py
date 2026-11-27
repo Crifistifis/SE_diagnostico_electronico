@@ -6,7 +6,8 @@ from tkinter import messagebox, simpledialog, ttk
 import bd
 import confianza
 from catalogo import DISPOSITIVOS, SINTOMAS_POR_ID, raices_por_categoria
-from dialogo import Consulta, detectar_sintomas
+import extractor_ia
+from dialogo import Consulta
 
 FUENTE = "Segoe UI"
 
@@ -182,7 +183,13 @@ class App(tk.Tk):
     # ═════════════════════ detección en texto libre ═════════════════════
     def _detectar(self, silencioso=False):
         texto = self.txt_desc.get("1.0", "end").strip()
-        ids = detectar_sintomas(texto, self.tipo.get()) if texto else []
+        if texto:
+            resultado = extractor_ia.analizar(texto, self.tipo.get())
+            ids = resultado["presentes"]
+        else:
+            resultado = None
+            ids = []
+
         self.extra = {i for i in ids if i not in self.checks}
         for i in ids:
             if i in self.checks:
@@ -194,14 +201,25 @@ class App(tk.Tk):
                 self._log("Escribe primero una descripción en el cuadro de la izquierda.\n",
                           "suave")
             elif ids:
-                self._log("Detecté esto en tu descripción:\n", "sistema")
+                fuente = resultado["fuente"]
+                self._log(f"Detecté esto en tu descripción (vía {fuente}):\n", "sistema")
                 for i in ids:
                     self._log(f"  • {SINTOMAS_POR_ID[i]['texto']}\n")
+                if resultado.get("no_catalogados"):
+                    self._log("\nTambién mencionas algo que no está en mi catálogo:\n",
+                              "sistema")
+                    for frase in resultado["no_catalogados"]:
+                        self._log(f"  ⚬ {frase}\n")
+                if resultado.get("aviso"):
+                    self._log(f"\n({resultado['aviso']})\n", "suave")
                 self._log("\nLos síntomas principales quedaron marcados en la lista; "
                           "revísalos y corrige lo que no sea correcto.\n", "suave")
             else:
-                self._log("No reconocí síntomas en tu texto. Prueba con otras palabras "
-                          "o marca las opciones de la lista.\n", "suave")
+                aviso = ""
+                if resultado and resultado.get("aviso"):
+                    aviso = f" ({resultado['aviso']})"
+                self._log(f"No reconocí síntomas en tu texto{aviso}. Prueba con otras "
+                          "palabras o marca las opciones de la lista.\n", "suave")
         return ids
 
     # ═════════════════════ consulta ═════════════════════
