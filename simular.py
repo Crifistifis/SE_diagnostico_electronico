@@ -54,7 +54,9 @@ PRECISION_REAL = {
 
 def generar():
     base = {}   # regla -> (confianza del experto, falla)
-    for tipo, sintomas in ESCENARIOS:
+    total = len(ESCENARIOS)
+    for idx, (tipo, sintomas) in enumerate(ESCENARIOS, 1):
+        print(f"\rSimulando escenarios... {idx}/{total}", end="", flush=True)
         for _ in range(REPETICIONES):
             c = Consulta(tipo, sintomas)
             while not c.terminada():
@@ -66,6 +68,7 @@ def generar():
                 p = PRECISION_REAL.get(h["regla"], h["confianza"])
                 bd.guardar_feedback(diagnostico_id,
                                     "correcto" if random.random() < p else "incorrecto")
+    print("\r" + " " * 35 + "\r", end="", flush=True)
     return base
 
 
@@ -73,16 +76,72 @@ def mostrar(base):
     conteos = bd.conteos_por_regla()
     print(f"\nDATOS SINTÉTICOS · {bd.total_consultas()} consultas simuladas")
     print(f"Fórmula: (aciertos + {confianza.K} × experto) / (evaluados + {confianza.K})\n")
-    print(f"{'Regla':<6}{'Experto':>8}{'Casos':>7}{'Acierto':>9}{'Nueva':>8}   Falla")
+    print("COMPARATIVA POR REGLA: ANTES (EXPERTO) VS. DESPUÉS (AJUSTADA)")
+    print(f"{'Regla':<6}{'Antes':>7}{'Casos':>7}{'Acierto':>9}{'Después':>9}"
+          f"{'Cambio':>8}  {'Estado':<11} Falla")
+    print("-" * 88)
+
+    errores_antes = []
+    errores_despues = []
+
     for regla in sorted(conteos, key=lambda r: int(r[1:])):
         ok, mal = conteos[regla]
+        total = ok + mal
+        acierto = ok / total
         inicial, falla = base[regla]
         if regla in confianza.REGLAS_FIJAS:
-            nueva, marca = inicial, " (fija)"
+            nueva = inicial
+            estado = "fija"
         else:
-            nueva, marca = confianza.confianza_ajustada(inicial, ok, mal), ""
-        print(f"{regla:<6}{inicial:>8.0%}{ok + mal:>7}{ok / (ok + mal):>9.0%}"
-              f"{nueva:>8.0%}   {falla}{marca}")
+            nueva = confianza.confianza_ajustada(inicial, ok, mal)
+            errores_antes.append(abs(inicial - acierto))
+            errores_despues.append(abs(nueva - acierto))
+            diff = nueva - inicial
+            if abs(diff) < 0.005:
+                estado = "sin cambio"
+            elif diff > 0:
+                estado = "subió"
+            else:
+                estado = "bajó"
+        delta = f"{(nueva - inicial):+.0%}"
+        print(f"{regla:<6}{inicial:>7.0%}{total:>7}{acierto:>9.0%}{nueva:>9.0%}"
+              f"{delta:>8}  {estado:<11} {falla}")
+
+    if errores_antes:
+        mae_antes = sum(errores_antes) / len(errores_antes)
+        mae_despues = sum(errores_despues) / len(errores_despues)
+        print("-" * 88)
+        print(f"Error promedio respecto al acierto observado (sin reglas fijas): "
+              f"Antes {mae_antes:.1%}  →  Después {mae_despues:.1%}")
+
+
+def comparar_escenarios():
+    """Muestra ejemplos concretos de diagnóstico antes y después del ajuste."""
+    print("\nEJEMPLOS DE EVALUACIÓN: DIAGNÓSTICO ANTES VS. DESPUÉS")
+    print("=" * 88)
+    for tipo, sintomas in ESCENARIOS:
+        c = Consulta(tipo, sintomas)
+        while not c.terminada():
+            c.responder("no_se")
+        antes = c.diagnosticar(usar_bd=False)[:3]
+        despues = c.diagnosticar(usar_bd=True)[:3]
+        por_regla_antes = {h["regla"]: (pos, h["confianza"])
+                           for pos, h in enumerate(antes, 1)}
+
+        cambios = [h for h in despues
+                   if abs(h["confianza"] - por_regla_antes.get(h["regla"], (0, h["confianza"]))[1]) >= 0.01]
+        if not cambios and [h["regla"] for h in antes] == [h["regla"] for h in despues]:
+            continue
+
+        print(f"\nEscenario: {tipo} | síntomas={', '.join(sintomas)}")
+        print(f"  {'Pos':<12}{'Regla':<6}{'Antes':>8}{'Después':>10}{'Cambio':>9}  Falla")
+        for pos, h in enumerate(despues, 1):
+            pos_a, conf_a = por_regla_antes.get(h["regla"], (pos, h["confianza"]))
+            marca_pos = f"{pos}" if pos == pos_a else f"{pos} (antes {pos_a})"
+            delta = h["confianza"] - conf_a
+            print(f"  {marca_pos:<12}{h['regla']:<6}{conf_a:>8.0%}{h['confianza']:>10.0%}"
+                  f"{delta:>+9.0%}  {h['falla']}")
+
     print("\nAbre la interfaz con estos datos:  python app.py --demo")
 
 
@@ -92,3 +151,4 @@ if __name__ == "__main__":
         bd.RUTA.unlink()
     bd.inicializar()
     mostrar(generar())
+    comparar_escenarios()
