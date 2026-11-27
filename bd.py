@@ -45,6 +45,13 @@ CREATE TABLE IF NOT EXISTS feedback (
     fecha          TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS no_catalogados (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    fecha       TEXT NOT NULL,
+    dispositivo TEXT NOT NULL,
+    frase       TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_diagnosticos_regla ON diagnosticos(regla);
 """
 
@@ -139,6 +146,68 @@ def conteos_por_regla():
 def total_consultas():
     with closing(_conectar()) as con:
         return con.execute("SELECT COUNT(*) FROM consultas").fetchone()[0]
+
+
+def guardar_no_catalogados(dispositivo, frases):
+    """Guarda frases mencionadas por el usuario que no están en el catálogo."""
+    limpias = [f.strip() for f in (frases or []) if isinstance(f, str) and f.strip()]
+    if not limpias:
+        return
+    ahora = _ahora()
+    with closing(_conectar()) as con, con:
+        con.executemany(
+            "INSERT INTO no_catalogados (fecha, dispositivo, frase) VALUES (?, ?, ?)",
+            [(ahora, dispositivo, f) for f in limpias],
+        )
+
+
+def fallas_frecuentes(limite=15):
+    """Top de fallas diagnosticadas: (regla, falla, mostrados, correctos, incorrectos)."""
+    sql = """
+        SELECT d.regla, d.falla,
+               COUNT(*)                                     AS mostrados,
+               COALESCE(SUM(f.resultado = 'correcto'), 0)   AS correctos,
+               COALESCE(SUM(f.resultado = 'incorrecto'), 0) AS incorrectos
+        FROM diagnosticos d
+        LEFT JOIN feedback f ON f.diagnostico_id = d.id
+        GROUP BY d.regla, d.falla
+        ORDER BY mostrados DESC, correctos DESC, d.regla
+        LIMIT ?
+    """
+    with closing(_conectar()) as con:
+        return con.execute(sql, (limite,)).fetchall()
+
+
+def reglas_que_mas_fallan(limite=15):
+    """Reglas ordenadas por mayor porcentaje de fallos entre las evaluadas."""
+    sql = """
+        SELECT d.regla, d.falla,
+               COUNT(*) AS evaluados,
+               SUM(f.resultado = 'incorrecto') AS incorrectos,
+               CAST(SUM(f.resultado = 'incorrecto') AS REAL) / COUNT(*) AS tasa_fallo
+        FROM diagnosticos d
+        JOIN feedback f ON f.diagnostico_id = d.id
+        WHERE f.resultado IN ('correcto', 'incorrecto')
+        GROUP BY d.regla, d.falla
+        HAVING incorrectos > 0
+        ORDER BY tasa_fallo DESC, incorrectos DESC, d.regla
+        LIMIT ?
+    """
+    with closing(_conectar()) as con:
+        return con.execute(sql, (limite,)).fetchall()
+
+
+def frases_no_catalogadas(limite=30):
+    """Frases no catalogadas agrupadas por texto y dispositivo."""
+    sql = """
+        SELECT dispositivo, MIN(frase) AS frase, COUNT(*) AS veces, MAX(fecha) AS ultima
+        FROM no_catalogados
+        GROUP BY dispositivo, LOWER(frase)
+        ORDER BY veces DESC, ultima DESC
+        LIMIT ?
+    """
+    with closing(_conectar()) as con:
+        return con.execute(sql, (limite,)).fetchall()
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ class App(tk.Tk):
         self.tipo = tk.StringVar(value="celular")
         self.checks = {}      # id de síntoma -> BooleanVar (lista principal)
         self.extra = set()    # síntomas detectados en el texto que no están en la lista
+        self.no_catalogados = []                    # frases no catalogadas detectadas
         self.consulta = None  # Consulta en curso (None = no hay ninguna)
         self.texto_consulta = ""                    # texto libre de la consulta en curso
         self.var_guardar = tk.BooleanVar(value=True)  # ¿guardar la consulta en la BD?
@@ -141,8 +142,12 @@ class App(tk.Tk):
         self.lbl_prog.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
         self.panel_preg.grid_remove()
 
-        ttk.Button(der, text="Nueva consulta", command=self._nueva
-                   ).grid(row=2, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        pie = ttk.Frame(der)
+        pie.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Button(pie, text="Estadísticas", command=self._abrir_estadisticas
+                   ).pack(side="left")
+        ttk.Button(pie, text="Nueva consulta", command=self._nueva
+                   ).pack(side="right")
 
     # ═════════════════════ lista de síntomas ═════════════════════
     def _cargar_lista(self):
@@ -162,6 +167,7 @@ class App(tk.Tk):
 
     def _al_cambiar_tipo(self):
         self.extra.clear()
+        self.no_catalogados = []
         self._cargar_lista()
 
     def _rueda(self, event):
@@ -186,9 +192,11 @@ class App(tk.Tk):
         if texto:
             resultado = extractor_ia.analizar(texto, self.tipo.get())
             ids = resultado["presentes"]
+            self.no_catalogados = resultado.get("no_catalogados", [])
         else:
             resultado = None
             ids = []
+            self.no_catalogados = []
 
         self.extra = {i for i in ids if i not in self.checks}
         for i in ids:
@@ -334,8 +342,11 @@ class App(tk.Tk):
         if not (self.bd_ok and self.var_guardar.get() and mostrados):
             return []
         try:
-            return bd.guardar_consulta(self.consulta.tipo, self.texto_consulta,
-                                       self.consulta.presentes(), mostrados)
+            ids = bd.guardar_consulta(self.consulta.tipo, self.texto_consulta,
+                                      self.consulta.presentes(), mostrados)
+            if self.no_catalogados:
+                bd.guardar_no_catalogados(self.consulta.tipo, self.no_catalogados)
+            return ids
         except Exception as e:
             self._log(f"\n(No se pudo guardar la consulta: {e})\n", "suave")
             return []
@@ -385,12 +396,113 @@ class App(tk.Tk):
     def _nueva(self):
         self.consulta = None
         self.extra.clear()
+        self.no_catalogados = []
         self.panel_preg.grid_remove()
         self._bloquear_entrada(False)
         self.txt_desc.delete("1.0", "end")
         for var in self.checks.values():
             var.set(False)
         self._mensaje_inicial()
+
+    # ═════════════════════ panel de estadísticas ═════════════════════
+    def _abrir_estadisticas(self):
+        if not self.bd_ok:
+            messagebox.showwarning("Base de datos",
+                                   "La base de datos no está disponible.")
+            return
+        if getattr(self, "_win_stats", None) and self._win_stats.winfo_exists():
+            self._win_stats.lift()
+            self._win_stats.focus_force()
+            self._cargar_estadisticas()
+            return
+
+        win = tk.Toplevel(self)
+        win.title("Estadísticas del sistema experto")
+        win.geometry("780x500")
+        win.minsize(640, 400)
+        self._win_stats = win
+
+        top = ttk.Frame(win, padding=(12, 10, 12, 6))
+        top.pack(fill="x")
+        self._lbl_stats_resumen = ttk.Label(top, text="", font=(FUENTE, 10, "bold"))
+        self._lbl_stats_resumen.pack(side="left")
+        ttk.Button(top, text="Actualizar", command=self._cargar_estadisticas
+                   ).pack(side="right")
+
+        nb = ttk.Notebook(win)
+        nb.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+
+        self._tree_fallas = self._crear_tabla(nb, "Fallas más frecuentes", [
+            ("regla", "Regla", 65, "center"),
+            ("falla", "Falla diagnosticada", 370, "w"),
+            ("mostrados", "Mostrados", 85, "center"),
+            ("correctos", "Acertó", 75, "center"),
+            ("incorrectos", "Falló", 75, "center"),
+        ])
+        self._tree_fallos = self._crear_tabla(nb, "Reglas que más fallan", [
+            ("regla", "Regla", 65, "center"),
+            ("falla", "Falla diagnosticada", 370, "w"),
+            ("evaluados", "Evaluados", 85, "center"),
+            ("incorrectos", "Fallos", 75, "center"),
+            ("tasa", "% Fallo", 85, "center"),
+        ])
+        self._tree_no_cat = self._crear_tabla(nb, "Frases no catalogadas", [
+            ("dispositivo", "Dispositivo", 110, "center"),
+            ("frase", "Frase reportada por el usuario", 380, "w"),
+            ("veces", "Veces", 65, "center"),
+            ("ultima", "Última vez", 140, "center"),
+        ])
+        self._cargar_estadisticas()
+
+    @staticmethod
+    def _crear_tabla(notebook, titulo, columnas):
+        frame = ttk.Frame(notebook, padding=6)
+        notebook.add(frame, text=titulo)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+
+        ids = [c[0] for c in columnas]
+        tree = ttk.Treeview(frame, columns=ids, show="headings")
+        for cid, texto, ancho, anchor in columnas:
+            tree.heading(cid, text=texto)
+            tree.column(cid, width=ancho, anchor=anchor,
+                        stretch=(anchor == "w"))
+        sb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        return tree
+
+    def _cargar_estadisticas(self):
+        try:
+            total = bd.total_consultas()
+            fallas = bd.fallas_frecuentes()
+            fallos = bd.reglas_que_mas_fallan()
+            no_cat = bd.frases_no_catalogadas()
+        except Exception as e:
+            messagebox.showerror("Base de datos",
+                                 f"No se pudieron leer las estadísticas:\n{e}")
+            return
+
+        self._lbl_stats_resumen.config(
+            text=f"Consultas guardadas: {total}   ·   Archivo: {bd.RUTA.name}"
+        )
+
+        for tree in (self._tree_fallas, self._tree_fallos, self._tree_no_cat):
+            tree.delete(*tree.get_children())
+
+        for regla, falla, mostrados, ok, mal in fallas:
+            self._tree_fallas.insert("", "end",
+                                     values=(regla, falla, mostrados, ok, mal))
+
+        for regla, falla, evaluados, mal, tasa in fallos:
+            self._tree_fallos.insert("", "end",
+                                     values=(regla, falla, evaluados, mal, f"{tasa:.0%}"))
+
+        for disp, frase, veces, ultima in no_cat:
+            nombre_disp = DISPOSITIVOS.get(disp, disp)
+            self._tree_no_cat.insert("", "end",
+                                     values=(nombre_disp, frase, veces, ultima.replace("T", " ")))
 
     # ═════════════════════ utilidades ═════════════════════
     def _bloquear_entrada(self, bloquear):
